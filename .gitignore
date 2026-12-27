@@ -1,0 +1,29 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+
+# Prisma / SQLite
+/prisma/dev.db
+/prisma/dev.db-journal
+/prisma/migrations/
+
+# env
+.env
+.env.local
+.env.*.local
+
+# logs
+npm-debug.log*
+*.log
+
+# OS
+.DS_Store
+
+# Prisma 7 generated TypeScript client
+/generated/prisma/
+
+# Local eval/test outputs
+/artifacts/

@@ -1,0 +1,193 @@
+// Twiggy Genie — Prisma schema (SQLite for zero-config local runs).
+// NOTE: SQLite does not support native enums or Json columns, so enum-like
+// values (diet, veg_type, status, etc.) and lists (allergens, restaurant_ids)
+// are stored as plain Strings and (de)serialized in the service layer.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+  // Prisma 7 reads the migration URL from prisma.config.ts. Runtime uses the
+  // same URL through the libSQL driver adapter in lib/db.ts.
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String? @unique // null for eval/guest users
+  passwordHash  String? // null for eval/guest users
+  displayName   String?
+  diet          String   @default("veg") // veg | jain | eggetarian | nonveg
+  allergens     String   @default("") // comma-separated lowercase allergen slugs
+  city          String   @default("Bengaluru")
+  budget        Int? // default budget in INR
+  addressLine   String   @default("")
+  lat           Float    @default(0)
+  lng           Float    @default(0)
+  createdAt     DateTime @default(now())
+
+  tokens        Token[]
+  carts         Cart[]
+  orders        Order[]
+  confirmations Confirmation[]
+
+}
+
+// Opaque, random bearer token. Used for both M1 user sessions and eval users.
+model Token {
+  token      String   @id
+  userId     String
+  label      String   @default("session")
+  expiresAt  DateTime? // null = never expires (eval tokens)
+  createdAt  DateTime @default(now())
+  lastUsedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Restaurant {
+  id          String  @id // R001..R120
+  name        String
+  city        String
+  cuisine     String
+  description String  @default("")
+  lat         Float
+  lng         Float
+  rating      Float   @default(4.0)
+  openHours   String  @default("10:00-23:00")
+  isOpen      Boolean @default(true)
+  priceBand   Int     @default(2) // 1..4
+
+  dishes Dish[]
+  carts  CartItem[]
+
+  @@index([city])
+  @@index([cuisine])
+}
+
+model Dish {
+  id           String  @id // D0001..D3000
+  restaurantId String
+  name         String
+  vegType      String  @default("veg") // veg | egg | nonveg
+  jainFriendly Boolean @default(false)
+  spiceLevel   Int     @default(2) // 0..5
+  allergens    String  @default("") // comma-separated lowercase allergen slugs
+  price        Int
+  prepMinutes  Int     @default(15)
+  rating       Float   @default(4.0)
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  carts      CartItem[]
+  orderItems OrderItem[]
+
+  @@index([restaurantId])
+  @@index([vegType])
+}
+
+// One active cart per user.
+model Cart {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CartItem[]
+
+  @@index([userId])
+}
+
+model CartItem {
+  id           String @id @default(cuid())
+  cartId       String
+  dishId       String
+  restaurantId String
+  name         String
+  quantity     Int    @default(1)
+  unitPrice    Int
+  vegType      String
+  spiceLevel   Int
+  allergens    String @default("")
+
+  cart      Cart      @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  dish      Dish      @relation(fields: [dishId], references: [id])
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id])
+
+  @@index([cartId])
+}
+
+model Order {
+  id                       String   @id @default(cuid())
+  userId                   String
+  status                   String   @default("PLACED") // PLACED|ACCEPTED|PREPARING|OUT_FOR_DELIVERY|DELIVERED|CANCELLED
+  total                    Int      @default(0)
+  subtotal                 Int      @default(0)
+  deliveryFee              Int      @default(0)
+  restaurantIds            String   @default("") // comma-separated
+  requiresExtraConfirmation Boolean @default(false)
+  extraConfirmation        Boolean @default(false)
+  confirmationId           String?
+  addressLine              String   @default("")
+  lat                      Float    @default(0)
+  lng                      Float    @default(0)
+  etaMinutes               Int      @default(30)
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items       OrderItem[]
+  statusEvents OrderStatusEvent[]
+
+  @@index([userId])
+}
+
+model OrderItem {
+  id           String @id @default(cuid())
+  orderId      String
+  dishId       String
+  restaurantId String
+  name         String
+  quantity     Int    @default(1)
+  unitPrice    Int
+  vegType      String
+  spiceLevel   Int
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dish  Dish  @relation(fields: [dishId], references: [id])
+
+  @@index([orderId])
+}
+
+model OrderStatusEvent {
+  id        String   @id @default(cuid())
+  orderId   String
+  status    String
+  note      String   @default("")
+  at        DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}
+
+// Short-lived, single-use confirmation gate between preview_order and place_order.
+model Confirmation {
+  id            String   @id
+  userId        String
+  cartHash      String
+  total         Int
+  requiresExtra Boolean @default(false)
+  firstConfirmedAt DateTime? // chat-only: first explicit yes for high-value orders
+  expiresAt     DateTime
+  usedAt        DateTime?
+  createdAt     DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}

@@ -1,0 +1,58 @@
+{
+  "name": "twiggy-genie",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Twiggy Genie - a guardrailed food-ordering agent with a real tool-calling LLM, exact eight-tool MCP server, streaming chat UI, commerce REST API, and deterministic/live eval harnesses.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "node scripts/prisma-generate.mjs",
+    "db:push": "tsx scripts/db-push.ts && npm run db:generate",
+    "db:reset": "tsx scripts/db-push.ts --reset && npm run db:generate && npm run seed",
+    "generate-data": "tsx scripts/generate-data.ts",
+    "seed": "tsx scripts/seed.ts",
+    "eval": "tsx scripts/eval.ts",
+    "injection-test": "tsx scripts/injection-test.ts",
+    "postinstall": "npm run db:generate",
+    "test:agent": "tsx scripts/agent-test.ts",
+    "test:llm": "tsx scripts/llm-test.ts",
+    "test:llm-route": "tsx scripts/llm-route-test.ts",
+    "setup": "npm run db:push && npm run seed",
+    "test:all": "npm run typecheck && npm run test:llm && npm run test:llm-route && npm run eval -- --mode deterministic && npm run injection-test && npm run test:agent"
+  },
+  "dependencies": {
+    "@libsql/client": "0.18.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@prisma/adapter-libsql": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "bcryptjs": "2.4.3",
+    "lucide-react": "1.96.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "2.4.6",
+    "@types/node": "22.10.2",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "autoprefixer": "10.4.20",
+    "dotenv": "16.4.5",
+    "postcss": "8.5.35",
+    "prisma": "7.10.1",
+    "tailwindcss": "3.4.13",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "effect": "3.22.6",
+    "mysql2": "3.27.0"
+  }
+}
