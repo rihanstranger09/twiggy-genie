@@ -263,38 +263,6 @@ async function requestProviderRound(
     let response: Response | null = null;
     let lastErrorBody = "";
     for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
-      try {
-        response = await fetch(`${config.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${config.apiKey}`,
-            "Content-Type": "application/json",
-            Accept: "text/event-stream, application/json",
-          },
-          body: JSON.stringify({
-            model: config.model,
-            messages,
-            tools,
-            tool_choice: "auto",
-            stream: true,
-            stream_options: { include_usage: true },
-            temperature: 0.2,
-            max_tokens: 1400,
-          }),
-          signal: controller.signal,
-        });
-      } catch (error) {
-        if (controller.signal.aborted) {
-          throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
-        }
-        throw new AppError("LLM_PROVIDER_UNREACHABLE", `Could not reach the ${config.provider} provider.`, 502, {
-          cause: error instanceof Error ? error.message : String(error),
-        });
-      }
-
-         let response: Response | null = null;
-    let lastErrorBody = "";
-    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
       let currentResponse: Response;
       try {
         currentResponse = await fetch(`${config.baseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -343,11 +311,9 @@ async function requestProviderRound(
     if (!response) {
       throw providerError(502, lastErrorBody);
     }
-
     if (!response.ok) {
-    throw providerError(response.status, lastErrorBody);
+      throw providerError(response.status, lastErrorBody);
     }
-
 
     const calls = new Map<number, MutableToolCall>();
     let text = "";
@@ -463,6 +429,7 @@ async function requestProviderRound(
     clearTimeout(timeout);
   }
 }
+
 
 function parseArguments(call: MutableToolCall): Record<string, unknown> {
   if (call.argumentsValue !== undefined) {
