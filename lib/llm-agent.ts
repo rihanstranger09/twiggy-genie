@@ -93,7 +93,7 @@ type ToolExecution = {
 
 const MAX_ROUNDS = 8;
 const MAX_HISTORY_MESSAGES = 12;
-const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_RETRIES = 0;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
