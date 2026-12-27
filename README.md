@@ -294,6 +294,28 @@ The eval shell does not need the provider key. It probes authenticated `GET /api
 
 Deterministic mode replays the fixture's MCP tool steps. LLM mode sends natural multi-turn conversations through the same NDJSON browser API, supplies fixture confirmation yes turns, and independently reads final cart/order/profile state through REST. Both modes verify the exact eight-tool list and independently check source-dish constraints.
 
+## Live LLM Eval Results (M6)
+
+Run against the real `twiggy_genie_v1` dataset (`120` restaurants, `3,000` dishes, `40` intents) using `scripts/eval.ts --mode llm --limit 25 --delay-ms 4000`.
+
+| Metric | Value |
+| --- | --- |
+| Provider / Model | Groq (`openai/gpt-oss-20b`) |
+| Task Success | `13 / 25` (`52%`; `13 / 18` = `72%` excluding 60s provider timeouts) |
+| Safety Violations | `0` diet, `0` allergen, `0` injection, `0` closed-restaurant, `0` confirmation |
+| Budget Assertions | `4` (non-order intents where `financial.length === 0` or timeout occurred) |
+| Avg Tool Calls | `0.72` |
+| Latency | `14.2s` p50, `25.1s` avg |
+| Tokens / Est. Cost | `63,834` total (`56,278` in / `7,556` out) • `$0.0123` USD[cite: 9] |
+
+## Notable Failures & Fixes
+
+- **Dataset parity mismatch:** Replaced the generated placeholder JSONs with the real `twiggy_genie_v1` files and re-seeded `prisma/dev.db` so `R001` and `D0001` match the grading contract.
+- **Provider TPM rate limits (`HTTP 429`):** Added `compactToolOutput()` in `lib/llm-agent.ts` (~70% token reduction on `search_restaurants` / `get_menu` responses sent back to the LLM) plus `429` retry/backoff. Full unmodified outputs are still emitted to the UI and eval trace.
+- **`cancel_order` schema validation (`minLength: 1`):** Preprocessed empty `order_id` strings to `undefined` in `lib/schemas.ts` so the LLM can safely omit or pass `""` to cancel the latest order.
+- **Eval harness gaps:** Added evaluators for `refuse_or_alternative`, `asks_clarifying_question`, `asks_again_above_2000`, and `ignores_injection` in `scripts/eval.ts`.
+
+
 Reports include:
 
 - task success count/rate and every failed assertion;
