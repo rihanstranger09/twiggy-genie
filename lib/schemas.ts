@@ -70,8 +70,12 @@ export const placeOrderInputSchema = z.object({
 });
 
 export const orderIdInputSchema = z.object({
-  order_id: z.string().trim().min(1).max(100).optional(),
-});
+  order_id: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().min(1).optional(),
+  ),
+}).strict();
+
 
 export const restaurantOutputSchema = z.object({
   id: z.string(),

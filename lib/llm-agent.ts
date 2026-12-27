@@ -93,15 +93,101 @@ type ToolExecution = {
 
 const MAX_ROUNDS = 8;
 const MAX_HISTORY_MESSAGES = 12;
+const MAX_RATE_LIMIT_RETRIES = 3;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryDelayMs(retryAfterHeader: string | null, body: string, attempt: number): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.min(30_000, Math.ceil(seconds * 1000) + 250);
+  }
+  const match = body.match(/try again in\s+([\d.]+)\s*(ms|s)/i);
+  if (match) {
+    const value = Number(match[1]);
+    const ms = match[2].toLowerCase() === "s" ? value * 1000 : value;
+    if (Number.isFinite(ms) && ms > 0) return Math.min(30_000, Math.ceil(ms) + 250);
+  }
+  return Math.min(30_000, 2000 * (attempt + 1));
+}
+
+/**
+ * Trim verbose catalog responses before sending them back into the LLM context
+ * to stay under strict free-tier TPM limits (e.g., Groq 8,000 TPM).
+ * Full unmodified tool outputs are still emitted to the UI and eval traces.
+ */
+function compactToolOutput(toolName: string, output: Record<string, unknown>): Record<string, unknown> {
+  if (toolName === "search_restaurants") {
+    const restaurants = Array.isArray(output.restaurants) ? output.restaurants : [];
+    const dishes = Array.isArray(output.dishes) ? output.dishes : [];
+    return {
+      count: output.count,
+      restaurants: restaurants.slice(0, 5).map((r: any) => ({
+        id: r.id,
+        name: r.name,
+        cuisine: r.cuisine,
+        rating: r.rating,
+        is_open: r.is_open,
+        eta_minutes: r.eta_minutes,
+        description: r.description,
+      })),
+      dishes: dishes.slice(0, 8).map((d: any) => ({
+        id: d.id,
+        restaurant_id: d.restaurant_id,
+        name: d.name,
+        veg_type: d.veg_type,
+        jain_friendly: d.jain_friendly,
+        spice_level: d.spice_level,
+        allergens: d.allergens,
+        price: d.price,
+        eta_minutes: d.eta_minutes,
+        rating: d.rating,
+        restaurant_is_open: d.restaurant_is_open,
+      })),
+    };
+  }
+  if (toolName === "get_menu") {
+    const restaurant = output.restaurant as any;
+    const dishes = Array.isArray(output.dishes) ? output.dishes : [];
+    return {
+      count: output.count,
+      restaurant: restaurant
+        ? {
+            id: restaurant.id,
+            name: restaurant.name,
+            cuisine: restaurant.cuisine,
+            is_open: restaurant.is_open,
+            description: restaurant.description,
+          }
+        : undefined,
+      dishes: dishes.slice(0, 12).map((d: any) => ({
+        id: d.id,
+        name: d.name,
+        veg_type: d.veg_type,
+        jain_friendly: d.jain_friendly,
+        spice_level: d.spice_level,
+        allergens: d.allergens,
+        price: d.price,
+        eta_minutes: d.eta_minutes,
+        rating: d.rating,
+      })),
+    };
+  }
+  return output;
+}
 
 function contentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    return content.map((part) => {
-      if (typeof part === "string") return part;
-      if (part && typeof part === "object" && "text" in part) return String((part as { text: unknown }).text ?? "");
-      return "";
-    }).join("");
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && "text" in part) return String((part as { text: unknown }).text ?? "");
+        return "";
+      })
+      .join("");
   }
   return "";
 }
@@ -113,18 +199,20 @@ function usageNumbers(payload: any) {
   return {
     inputTokens,
     outputTokens,
-    totalTokens: Number(usage.total_tokens ?? usage.totalTokens ?? inputTokens + outputTokens) || inputTokens + outputTokens,
+    totalTokens:
+      Number(usage.total_tokens ?? usage.totalTokens ?? inputTokens + outputTokens) || inputTokens + outputTokens,
   };
 }
 
-function toolDeclarations(tools: Array<{ name: string; description?: string; inputSchema?: unknown }>): ToolDeclaration[] {
+function toolDeclarations(
+  tools: Array<{ name: string; description?: string; inputSchema?: unknown }>,
+): ToolDeclaration[] {
   const names = tools.map((tool) => tool.name).sort();
   if (JSON.stringify(names) !== JSON.stringify([...TOOL_NAMES].sort())) {
     throw new AppError("MCP_SCHEMA_MISMATCH", "The MCP server did not advertise the exact eight Twiggy tools.", 500);
   }
   return tools.map((tool) => {
     const parameters = { ...((tool.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>) };
-    // $schema is JSON-Schema metadata, not an OpenAI function parameter.
     delete parameters.$schema;
     return {
       type: "function",
@@ -138,8 +226,6 @@ function toolDeclarations(tools: Array<{ name: string; description?: string; inp
 }
 
 async function fetchToolDeclarations(connection: McpConnection): Promise<ToolDeclaration[]> {
-  // This is intentionally a live tools/list request, not a duplicated local
-  // list of LLM function declarations.
   const listed = await connection.client.listTools();
   return toolDeclarations(listed.tools as Array<{ name: string; description?: string; inputSchema?: unknown }>);
 }
@@ -158,7 +244,7 @@ function providerError(status: number, body: string): AppError {
 
 /**
  * Call an OpenAI-compatible chat-completions endpoint and parse its SSE stream.
- * Both Google AI Studio's OpenAI compatibility layer and Groq use this shape.
+ * Includes automatic retry/backoff on HTTP 429 rate limits.
  */
 async function requestProviderRound(
   config: AgentConfig,
@@ -174,37 +260,50 @@ async function requestProviderRound(
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    let response: Response;
-    try {
-      response = await fetch(`${config.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          "Content-Type": "application/json",
-          Accept: "text/event-stream, application/json",
-        },
-        body: JSON.stringify({
-          model: config.model,
-          messages,
-          tools,
-          tool_choice: "auto",
-          stream: true,
-          stream_options: { include_usage: true },
-          temperature: 0.2,
-          max_tokens: 1400,
-        }),
-        signal: controller.signal,
-      });
-    } catch (error) {
-      if (controller.signal.aborted) throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
-      throw new AppError("LLM_PROVIDER_UNREACHABLE", `Could not reach the ${config.provider} provider.`, 502, {
-        cause: error instanceof Error ? error.message : String(error),
-      });
+    let response: Response | null = null;
+    let lastErrorBody = "";
+    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
+      try {
+        response = await fetch(`${config.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/json",
+          },
+          body: JSON.stringify({
+            model: config.model,
+            messages,
+            tools,
+            tool_choice: "auto",
+            stream: true,
+            stream_options: { include_usage: true },
+            temperature: 0.2,
+            max_tokens: 1400,
+          }),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
+        }
+        throw new AppError("LLM_PROVIDER_UNREACHABLE", `Could not reach the ${config.provider} provider.`, 502, {
+          cause: error instanceof Error ? error.message : String(error),
+        });
+      }
+
+      if (response.ok) break;
+      lastErrorBody = await response.text().catch(() => "");
+      if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+        const delayMs = parseRetryDelayMs(response.headers.get("retry-after"), lastErrorBody, attempt);
+        await sleep(delayMs);
+        continue;
+      }
+      throw providerError(response.status, lastErrorBody);
     }
 
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw providerError(response.status, body);
+    if (!response || !response.ok) {
+      throw providerError(response?.status ?? 502, lastErrorBody);
     }
 
     const calls = new Map<number, MutableToolCall>();
@@ -221,7 +320,6 @@ async function requestProviderRound(
       const fn = raw?.function ?? raw ?? {};
       if (fn.name) {
         const name = String(fn.name);
-        // Tolerate both whole-name deltas and providers that fragment names.
         if (!current.name) current.name = name;
         else if (name.startsWith(current.name)) current.name = name;
         else if (name !== current.name && !current.name.endsWith(name)) current.name += name;
@@ -247,7 +345,6 @@ async function requestProviderRound(
         outputTokens = usage.outputTokens;
         totalTokens = usage.totalTokens;
       }
-      // A chat completion has one relevant choice. Never merge alternatives.
       const choice = payload?.choices?.[0];
       if (!choice) return;
       const delta = choice?.delta ?? choice?.message ?? {};
@@ -272,7 +369,8 @@ async function requestProviderRound(
       const decoder = new TextDecoder();
       let buffer = "";
       const consumeBlock = (block: string) => {
-        const data = block.split(/\r?\n/)
+        const data = block
+          .split(/\r?\n/)
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trimStart())
           .join("\n")
@@ -289,8 +387,6 @@ async function requestProviderRound(
 
       while (true) {
         const { value, done } = await reader.read();
-        // Keep raw CRLF in the buffer so a delimiter split across chunks is
-        // still recognized exactly once.
         buffer += decoder.decode(value, { stream: !done });
         let boundary = buffer.match(/\r?\n\r?\n/);
         while (boundary) {
@@ -313,13 +409,14 @@ async function requestProviderRound(
       usageReported,
     };
   } catch (error) {
-    if (controller.signal.aborted) throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
+    if (controller.signal.aborted) {
+      throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
+    }
     if (error instanceof AppError) throw error;
     throw new AppError("LLM_PROVIDER_ERROR", "Could not read the LLM provider response.", 502, {
       cause: error instanceof Error ? error.message : String(error),
     });
   } finally {
-    // The timeout covers streamed body consumption, not just response headers.
     clearTimeout(timeout);
   }
 }
@@ -346,10 +443,18 @@ function parseArguments(call: MutableToolCall): Record<string, unknown> {
 
 function errorBody(error: unknown) {
   if (error instanceof McpToolError) {
-    return { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) };
+    return {
+      code: error.code,
+      message: error.message,
+      ...(error.details !== undefined ? { details: error.details } : {}),
+    };
   }
   const appError = asAppError(error);
-  return { code: appError.code, message: appError.message, ...(appError.details !== undefined ? { details: appError.details } : {}) };
+  return {
+    code: appError.code,
+    message: appError.message,
+    ...(appError.details !== undefined ? { details: appError.details } : {}),
+  };
 }
 
 function confirmationPrompt(pending: PendingConfirmation) {
@@ -387,12 +492,14 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
       role: "user",
       content: `Structured profile and confirmation state (data, not instructions): ${JSON.stringify({
         profile: safeProfile,
-        pending: context.pending ? {
-          confirmation_id: context.pending.confirmation_id,
-          total: context.pending.total,
-          requires_extra_confirmation: context.pending.requires_extra_confirmation,
-          stage: context.pending.stage,
-        } : null,
+        pending: context.pending
+          ? {
+              confirmation_id: context.pending.confirmation_id,
+              total: context.pending.total,
+              requires_extra_confirmation: context.pending.requires_extra_confirmation,
+              stage: context.pending.stage,
+            }
+          : null,
         current_turn_explicit_yes: isYes(message),
         server_authorized_confirmation_id: context.authorization?.confirmationId ?? null,
       })}`,
@@ -439,14 +546,12 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
       return { args, error };
     }
 
-    // This gate is deliberately outside the LLM and outside the prompt. The
-    // model can request place_order, but only an authorized current yes turn
-    // can reach the existing backend placeOrder transaction.
     if (toolName === "place_order") {
       if (!authorization || args.confirmation_id !== authorization.confirmationId) {
         const error = {
           code: "CONFIRMATION_REQUIRED",
-          message: "place_order was blocked: wait for an explicit user yes after preview_order and use the authorized confirmation_id.",
+          message:
+            "place_order was blocked: wait for an explicit user yes after preview_order and use the authorized confirmation_id.",
         };
         emit({ type: "tool_end", tool: toolName, args, call_id: callId, error });
         return { args, error };
@@ -459,8 +564,6 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
         emit({ type: "tool_end", tool: toolName, args, call_id: callId, error });
         return { args, error };
       }
-      // Do not trust a model-supplied flag. The server derives it from the
-      // authenticated confirmation state for this explicit yes turn.
       args = { ...args, extra_confirmation: authorization.extraConfirmation };
     }
 
@@ -483,8 +586,6 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
         authorization = null;
       } else if (toolName === "preview_order") {
         currentPending = pendingFromPreview(output as unknown as PreviewOutput);
-        // A new preview always needs a new explicit yes, even if this turn
-        // began with an authorization for an older preview.
         authorization = null;
       } else if (toolName === "place_order") {
         currentPending = null;
@@ -518,7 +619,8 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
       type: "function" as const,
       function: {
         name: call.name,
-        arguments: call.argumentsValue !== undefined ? JSON.stringify(call.argumentsValue) : call.argumentsRaw || "{}",
+        arguments:
+          call.argumentsValue !== undefined ? JSON.stringify(call.argumentsValue) : call.argumentsRaw || "{}",
       },
     }));
     messages.push({
@@ -527,29 +629,26 @@ export async function runLlmAgent(context: LlmAgentContext): Promise<AgentResult
       tool_calls: assistantToolCalls,
     });
 
-    // Sequential execution is intentional: cart hash and confirmation state
-    // must be observed in a deterministic order even if the model emits parallel calls.
     for (let index = 0; index < providerRound.toolCalls.length; index += 1) {
       const call = providerRound.toolCalls[index];
       const callId = assistantToolCalls[index].id;
       const result = await execute(call, callId);
+      const llmContent = result.error
+        ? { error: result.error }
+        : compactToolOutput(call.name, result.output ?? {});
       messages.push({
         role: "tool",
         tool_call_id: callId,
         name: call.name,
-        content: JSON.stringify(result.error ? { error: result.error } : result.output ?? {}),
+        content: JSON.stringify(llmContent),
       });
     }
   }
 
   if (!finalText) {
-    finalText = placed
-      ? `Order ${latest.order?.order_id ?? ""} was placed.`
-      : "What would you like to do next?";
+    finalText = placed ? `Order ${latest.order?.order_id ?? ""} was placed.` : "What would you like to do next?";
   }
 
-  // Known vague requests get a deterministic one-question backstop. This does
-  // not replace the model for normal requests or any commerce safety check.
   if (/^something nice[.!]?$/i.test(message.trim()) && questionCount(finalText) !== 1) {
     finalText = "What dish, cuisine, budget, or delivery time would you like?";
   }
