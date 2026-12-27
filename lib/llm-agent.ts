@@ -292,23 +292,58 @@ async function requestProviderRound(
         });
       }
 
-      if (response.ok) break;
-      lastErrorBody = await response.text().catch(() => "");
-      if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
-      const delayMs = parseRetryDelayMs(response.headers.get("retry-after"), lastErrorBody, attempt);
-      if (delayMs <= 8000) {
-      await sleep(delayMs);
-      continue;
+         let response: Response | null = null;
+    let lastErrorBody = "";
+    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
+      let currentResponse: Response;
+      try {
+        currentResponse = await fetch(`${config.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            "Content-Type": "application/json",
+            Accept: "text/event-stream, application/json",
+          },
+          body: JSON.stringify({
+            model: config.model,
+            messages,
+            tools,
+            tool_choice: "auto",
+            stream: true,
+            stream_options: { include_usage: true },
+            temperature: 0.2,
+            max_tokens: 1400,
+          }),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new AppError("LLM_TIMEOUT", `LLM provider timed out after ${timeoutMs}ms.`, 504);
+        }
+        throw new AppError("LLM_PROVIDER_UNREACHABLE", `Could not reach the ${config.provider} provider.`, 502, {
+          cause: error instanceof Error ? error.message : String(error),
+        });
       }
-}
-throw providerError(response.status, lastErrorBody);
 
-      throw providerError(response.status, lastErrorBody);
+      if (currentResponse.ok) {
+        response = currentResponse;
+        break;
+      }
+      lastErrorBody = await currentResponse.text().catch(() => "");
+      if (currentResponse.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+        const delayMs = parseRetryDelayMs(currentResponse.headers.get("retry-after"), lastErrorBody, attempt);
+        if (delayMs <= 8000) {
+          await sleep(delayMs);
+          continue;
+        }
+      }
+      throw providerError(currentResponse.status, lastErrorBody);
     }
 
     if (!response) {
-    throw providerError(502, lastErrorBody);
+      throw providerError(502, lastErrorBody);
     }
+
     if (!response.ok) {
     throw providerError(response.status, lastErrorBody);
     }
