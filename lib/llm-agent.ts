@@ -306,9 +306,13 @@ throw providerError(response.status, lastErrorBody);
       throw providerError(response.status, lastErrorBody);
     }
 
-    if (!response || !response.ok) {
-      throw providerError(response?.status ?? 502, lastErrorBody);
+    if (!response) {
+    throw providerError(502, lastErrorBody);
     }
+    if (!response.ok) {
+    throw providerError(response.status, lastErrorBody);
+    }
+
 
     const calls = new Map<number, MutableToolCall>();
     let text = "";
