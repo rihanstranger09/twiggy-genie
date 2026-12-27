@@ -93,7 +93,7 @@ type ToolExecution = {
 
 const MAX_ROUNDS = 8;
 const MAX_HISTORY_MESSAGES = 12;
-const MAX_RATE_LIMIT_RETRIES = 0;
+const MAX_RATE_LIMIT_RETRIES = 1;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -295,10 +295,14 @@ async function requestProviderRound(
       if (response.ok) break;
       lastErrorBody = await response.text().catch(() => "");
       if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
-        const delayMs = parseRetryDelayMs(response.headers.get("retry-after"), lastErrorBody, attempt);
-        await sleep(delayMs);
-        continue;
+      const delayMs = parseRetryDelayMs(response.headers.get("retry-after"), lastErrorBody, attempt);
+      if (delayMs <= 8000) {
+      await sleep(delayMs);
+      continue;
       }
+}
+throw providerError(response.status, lastErrorBody);
+
       throw providerError(response.status, lastErrorBody);
     }
 
